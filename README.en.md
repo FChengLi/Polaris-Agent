@@ -11,6 +11,14 @@ While learning about agents, I wanted to connect conversations, tool calls, task
 
 This repository is a record of my learning and experiments. I will update it from time to time as I learn, try new capabilities, and improve the implementation. It is a personal experimental project; features and interfaces may change. Questions, issues, and suggestions are welcome.
 
+## 0.2.0 · Windows workbench
+
+Open **工作台** in the lower-left corner to switch projects, quote code into a draft, inspect Git changes, or undo a built-in file write. Each project keeps its own conversations and memory. Run up to two tasks in separate Git worktrees, inspect the local checks, and review the results before merging anything.
+
+The composer supports opt-in text handoffs to local CLIs. Windows tools include manual PowerShell, loopback previews, and temporary single-use approvals. External CLI providers, Docker and mobile access require separate setup.
+
+[Release notes](CHANGELOG.md) · [Windows guide in Chinese](docs/windows-workbench.md) · [Implementation plan in Chinese](docs/windows-workbench-plan.md)
+
 ## Preview
 
 ![Polaris-Agent dark welcome screen](docs/images/workspace-dark.png)

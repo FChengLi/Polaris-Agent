@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -72,6 +75,58 @@ class SandboxSupervisor:
             env[name] = str(value)
         return env
 
+    @staticmethod
+    def docker_image() -> str | None:
+        image = os.environ.get("POLARIS_DOCKER_IMAGE", "").strip()
+        if sys.platform != "win32" or not image:
+            return None
+        if not re.fullmatch(r"[a-z0-9][a-z0-9./_:@-]{0,220}", image) or not shutil.which("docker.exe"):
+            return None
+        return image
+
+    def docker_command(self, image, name, executable, args):
+        if "," in str(self.workspace) or str(self.workspace).startswith("\\\\"):
+            raise SandboxError("Docker requires a local workspace path without commas")
+        return [
+            shutil.which("docker.exe"), "--host", "npipe:////./pipe/docker_engine", "run",
+            "--name", name, "--rm", "--pull=never", "--network=none", "--cap-drop=ALL", "--read-only",
+            "--security-opt=no-new-privileges", "--pids-limit=128", "--cpus=2", "--memory=1g",
+            "--tmpfs=/tmp:rw,nosuid,size=128m", "--workdir=/workspace",
+            "--mount", f"type=bind,source={self.workspace},target=/workspace,readonly",
+            "--entrypoint", executable, image, *args,
+        ]
+
+    async def _docker_run(self, image, executable, args, timeout):
+        name = "polaris-" + uuid.uuid4().hex
+        cmd = self.docker_command(image, name, executable, args)
+        options = {"cwd": self.workspace, "env": self.clean_environment(), "stdin": asyncio.subprocess.DEVNULL,
+                   "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **options)
+
+        async def tail(stream):
+            data = bytearray()
+            while block := await stream.read(16384):
+                data.extend(block)
+                del data[:-80000]
+            return data.decode("utf-8", "replace")
+
+        try:
+            async with asyncio.timeout(min(300, timeout)):
+                out, err, code = await asyncio.gather(tail(proc.stdout), tail(proc.stderr), proc.wait())
+            return ProcessResult(code, out, err)
+        except TimeoutError as exc:
+            raise SandboxError("Docker command timed out") from exc
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                cleanup = await asyncio.create_subprocess_exec(*cmd[:3], "rm", "-f", name, stdout=subprocess.DEVNULL,
+                                                               stderr=subprocess.DEVNULL, **options)
+                try:
+                    await asyncio.wait_for(cleanup.wait(), 6)
+                except TimeoutError:
+                    cleanup.kill()
+                    await cleanup.wait()
+
     def prepare_launch(
         self,
         executable: str,
@@ -121,6 +176,9 @@ class SandboxSupervisor:
         filesystem: str = "workspace",
         network: str = "allowed",
     ) -> ProcessResult:
+        image = self.docker_image()
+        if image and filesystem in {"workspace", "readonly"} and network in {"allowed", "denied"} and cwd is None and not env:
+            return await self._docker_run(image, executable, args, timeout)
         launch = self.prepare_launch(
             executable, args, cwd=cwd, env=env, filesystem=filesystem, network=network,
         )

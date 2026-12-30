@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .agent import ModelClient, ToolExecutor
+from . import __version__, engines
+from .agent import ModelClient, ProcessFailure, ToolExecutor
 from .checkpoint import CheckpointStore
 from .computer import ComputerClient
 from .computer_guard import ComputerStagnationGuard
@@ -29,11 +30,13 @@ from .memory import MemoryService
 from .permissions import PermissionRuleStore
 from .run_insights import summarize_run_usage
 from .runtime_policy import RepeatedToolCallGuard, RunBudget, RunBudgetConfig, RuntimePolicyError
+from .sandbox import SandboxSupervisor
 from .secrets import SecretStore
 from .skill_learning import SkillLearningService
 from .tasks import TaskService
 from .util import dumps, loads, now, uid
 from .wiki import WikiService, scan_knowledge
+from .workspace import Workspace
 
 Broadcaster = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -64,6 +67,8 @@ class Application:
         self.settings = settings or Settings()
         self.settings.ensure_dirs()
         self.db = Database(self.settings.database)
+        self.model_db = self.db
+        self.workspace = Workspace(self.settings.workspace_dir, self.db, self.settings.data_dir)
         self.secrets = SecretStore(self.settings.data_dir / "settings")
         self.mcp_manager = McpManager(self.settings.workspace_dir)
         self.computer = ComputerClient(self.settings, self._store_observation)
@@ -201,7 +206,7 @@ class Application:
         )
         return {
             "name": "KoreAgent Next",
-            "version": "0.1.0",
+            "version": __version__,
             "provider": self.settings.provider,
             "model": self.settings.model,
             "database": str(self.settings.database),
@@ -210,8 +215,10 @@ class Application:
             "rpc_methods": sorted(self.methods()),
             "legacy_permission_rules_needing_review": legacy_rules["n"] if legacy_rules else 0,
             "execution_capabilities": {
-                "workspace_sandbox": "macos-seatbelt" if sys.platform == "darwin" else "unavailable",
-                "shell_workspace": sys.platform == "darwin",
+                "workspace_sandbox": "macos-seatbelt" if sys.platform == "darwin" else (
+                    "docker-readonly" if SandboxSupervisor.docker_image() else "unavailable"
+                ),
+                "shell_workspace": sys.platform == "darwin" or bool(SandboxSupervisor.docker_image()),
                 "mcp_workspace": sys.platform == "darwin",
                 "host_process": True,
             },
@@ -231,7 +238,7 @@ class Application:
         return {"accepted": True}
 
     async def _model_view(self) -> dict[str, Any]:
-        saved = await self.db.get_json("model_settings", {})
+        saved = await self.model_db.get_json("model_settings", {})
         default_provider = saved.get("default_provider", self.settings.provider)
         known = {item.get("provider"): item for item in saved.get("providers", [])}
         providers = []
@@ -313,14 +320,14 @@ class Application:
         saved = {"default_provider": provider, "providers": clean}
         for key in ("reflection", "maintenance", "summary", "skill_learning"):
             saved[key] = params.get(key, {"enabled": True, "inherit_main": True, "provider": None, "model": None})
-        await self.db.set_json("model_settings", saved)
+        await self.model_db.set_json("model_settings", saved)
         return await self._model_view()
 
     async def model_settings_test(self, params: dict[str, Any]) -> dict[str, Any]:
         started = asyncio.get_running_loop().time()
         config = dict(params)
         provider = str(config.get("provider") or self.settings.provider)
-        saved = await self.db.get_json("model_settings", {})
+        saved = await self.model_db.get_json("model_settings", {})
         provider_config = next((p for p in saved.get("providers", []) if p.get("provider") == provider), {})
         base_url = str(config.get("base_url") or provider_config.get("base_url") or self.settings.base_url)
         official_hosts = {
@@ -605,10 +612,13 @@ class Application:
         mode = str(params.get("mode", "normal"))
         if mode not in {"normal", "plan"}:
             raise RpcFault(-32602, "mode must be normal or plan")
+        engine = str(params.get("engine", "builtin"))
+        if engine != "builtin" and (engine not in engines.NAMES or not engines.command(engine) or params.get("handoff") is not True):
+            raise RpcFault(-32602, "外部引擎不可用或未确认移交")
         with self._reserve_conversation(cid):
             await self._require_conversation(cid)
             await self._add_message(cid, {"role": "user", "content": content})
-            run = await self._new_run(cid, content, mode)
+            run = await self._new_run(cid, content, mode, source=None if engine == "builtin" else "engine:" + engine)
             result = await self._run_interactive(run)
         return {
             "conversation_id": cid,
@@ -627,10 +637,36 @@ class Application:
             self.running.pop(run["id"], None)
 
     async def _active_model_config(self) -> dict[str, Any]:
-        saved = await self.db.get_json("model_settings", {})
+        saved = await self.model_db.get_json("model_settings", {})
         provider = saved.get("default_provider", self.settings.provider)
         item = next((p for p in saved.get("providers", []) if p.get("provider") == provider), {})
         return {"provider": provider, **item, "api_key": self.secrets.get(provider)}
+
+    async def _external_run(self, run, engine):
+        cid = run["conversation_id"]
+        history = (await self.conversation_get({"conversation_id": cid}))["messages"]
+        task = await self.task_service.active_context(cid, run_id=run["id"])
+
+        async def notify(chunk):
+            await self.broadcast("agent.event", {"event_id": uid(), "run_id": run["id"], "conversation_id": cid,
+                                                "type": "assistant_delta", "step": 1, "delta": chunk, "event_time": now()})
+
+        content, counts = await engines.run_engine(engine, engines.handoff(history, task, run["mode"]), notify)
+        usage = {k: counts.get(k, 0) for k in ("input_tokens", "output_tokens")}
+        usage["total_tokens"] = sum(usage.values())
+        message = {"role": "assistant", "content": content}
+        await self._add_message(cid, message)
+        await self._event(run, "assistant_message", step=1, message=message, tool_call=None, tool_result=None,
+                          usage=usage, provider=engine, model=engines.NAMES[engine])
+        result = {"run_id": run["id"], "final_message": message, "messages": [], "steps": 1,
+                  "stop_reason": "completed", "usage": usage, "error": None}
+        if run["mode"] == "plan":
+            result["plan_task_id"] = (await self._create_plan_task(run, content))["id"]
+        run.update(status="completed", updated_at=now(), completed_at=now(), stop_reason="completed")
+        await self._save_run(run)
+        await self._event(run, "agent_completed", message=message, tool_call=None, tool_result=None,
+                          usage=usage, result=result, stop_reason="completed")
+        return result
 
     async def _execute_run(self, run: dict[str, Any], recovery_state: dict[str, Any] | None = None) -> dict[str, Any]:
         # 新 Run 从会话历史组装上下文；恢复 Run 则从检查点继续，沿用已消耗的预算。
@@ -638,6 +674,8 @@ class Application:
         try:
             await self._save_run(run)
             await self._event(run, "agent_started", message=None, tool_call=None, tool_result=None, usage=None)
+            if (run.get("source") or "").startswith("engine:"):
+                return await self._external_run(run, run["source"].split(":")[1])
             model_config = await self._active_model_config()
             model = ModelClient(self.settings, model_config)
             if recovery_state:
@@ -972,9 +1010,13 @@ class Application:
                         usage=None,
                     )
                     started = asyncio.get_running_loop().time()
+                    process_info = {}
                     try:
                         output = await tools.execute(run["id"], call["name"], call["arguments"], call["id"], mode=run["mode"])
                         success, error = True, None
+                    except ProcessFailure as exc:
+                        output, success, error = exc.output, False, str(exc)
+                        process_info = {"exit_code": exc.code}
                     except McpToolError as exc:
                         output, success, error = exc.payload, False, str(exc)
                     except Exception as exc:
@@ -1016,6 +1058,7 @@ class Application:
                             "output": output,
                             "error": error,
                             "duration_ms": duration_ms,
+                            **process_info,
                         },
                         usage=None,
                     )
@@ -1030,6 +1073,7 @@ class Application:
                             "output": output,
                             "error": error,
                             "duration_ms": duration_ms,
+                            **process_info,
                             "task_id": plan_task_id,
                             "task_step": steps,
                         },
@@ -1195,7 +1239,7 @@ class Application:
         )
 
     async def _role_model_config(self, role: str) -> dict[str, Any] | None:
-        saved = await self.db.get_json("model_settings", {})
+        saved = await self.model_db.get_json("model_settings", {})
         role_settings = saved.get(role, {"enabled": True, "inherit_main": True})
         if role_settings.get("enabled", True) is False:
             return None
@@ -1356,6 +1400,8 @@ class Application:
     async def run_recover(self, params: dict[str, Any]) -> dict[str, Any]:
         # 只恢复有检查点的终止 Run；新 Run 继承旧 Run 的消息和用量状态。
         old = (await self.run_get(params))["run"]
+        if (old.get("source") or "").startswith("engine:"):
+            raise RpcFault(-32001, "外部引擎不会自动重放，请重新确认并发送")
         if old["status"] not in {"failed", "cancelled", "interrupted"}:
             raise RpcFault(-32001, "Run is not recoverable")
         checkpoint = await self.checkpoints.get(old["id"])

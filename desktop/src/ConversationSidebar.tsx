@@ -1,3 +1,4 @@
+import { projectQuery } from './apiConfig'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -31,7 +32,7 @@ type Props = {
   drawer: boolean
   close(): void
 }
-const pinKey = 'koreagent:pinned-conversations'
+const pinKey = 'koreagent:pinned-conversations' + projectQuery()
 
 function shortDate(value: string) {
   const date = new Date(value)

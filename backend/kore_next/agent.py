@@ -955,6 +955,13 @@ class ModelClient:
         return f"Model provider network error: {exc}"
 
 
+class ProcessFailure(RuntimeError):
+    def __init__(self, code, output):
+        super().__init__(f"Command failed with exit code {code}")
+        self.code = code
+        self.output = f"exit_code={code}\n{output}"
+
+
 class ToolExecutor:
     """工具执行边界：先确认可见性与权限，再交给本地或外部实现。"""
 
@@ -974,6 +981,9 @@ class ToolExecutor:
         self.remember = remember
         self.mcp = mcp
         self.computer = computer
+        from .workspace import Workspace
+
+        self.workspace = getattr(services, "workspace", None) or Workspace(settings.workspace_dir, private=settings.data_dir)
         self.services = services
         self.sandbox = SandboxSupervisor(settings.workspace_dir)
         self.activated_tools: set[str] = set()
@@ -1043,30 +1053,31 @@ class ToolExecutor:
                 raise McpToolError(result)
             return result
         if name == "read_file":
-            path = self.sandbox.resolve(str(arguments.get("path", "")), must_exist=True)
-            if not path.is_file():
-                raise IsADirectoryError(path)
-            return path.read_text(encoding="utf-8")
+            from .workspace import read
+
+            data = read(self.workspace.path(str(arguments.get("path", ""))))
+            if data is None:
+                raise FileNotFoundError(arguments.get("path"))
+            return data.decode()
         if name == "list_files":
-            path = self.sandbox.resolve(str(arguments.get("path", ".")), must_exist=True)
-            if not path.is_dir():
-                raise NotADirectoryError(path)
-            entries = []
-            for item in sorted(path.iterdir())[:500]:
-                suffix = "/" if item.is_dir() else ""
-                entries.append(str(item.relative_to(self.settings.workspace_dir)) + suffix)
-            return "\n".join(entries)
+            result = self.workspace.tree(str(arguments.get("path", ".")))
+            return "\n".join(e["path"] + ("/" if e["directory"] else "") for e in result["entries"])
         if name == "write_file":
+            from .workspace import read
+
+            raw = str(arguments.get("path", ""))
+            path = self.workspace.path(raw)
+            before = read(path)
+            content = str(arguments.get("content", "")).encode()
             await self._require_approval(run_id, call_id, name, arguments, "写入工作区文件")
-            path = self.resolve(str(arguments.get("path", "")))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            content = str(arguments.get("content", ""))
-            path.write_text(content, encoding="utf-8")
-            return f"Wrote {len(content.encode('utf-8'))} bytes to {path.name}"
+            await self.workspace.write(raw, before, content, run_id, call_id)
+            return f"Wrote {len(content)} bytes to {path.name}"
         if name == "shell":
-            await self._require_approval(run_id, call_id, name, arguments, "执行本地命令")
+            container = self.sandbox.docker_image()
+            reason = f"在 Docker 只读工作区执行命令（无网络，镜像 {container}）" if container else "执行本地命令"
+            await self._require_approval(run_id, call_id, name, arguments, reason)
             command = str(arguments.get("command", ""))
-            argv = shlex.split(command, posix=os.name != "nt")
+            argv = shlex.split(command, posix=bool(container) or os.name != "nt")
             if not argv:
                 return "Empty command"
             result = await self.sandbox.run(
@@ -1077,6 +1088,8 @@ class ToolExecutor:
                 network="allowed",
             )
             output = result.stdout + (f"\n[stderr]\n{result.stderr}" if result.stderr else "")
+            if result.returncode:
+                raise ProcessFailure(result.returncode, output[-40_000:])
             return f"exit_code={result.returncode}\n{output[-40_000:]}"
         if name == "get_current_time":
             timezone = str(arguments.get("timezone") or "UTC")

@@ -5,7 +5,7 @@ import asyncio
 import json
 import logging
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import uvicorn
@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 from . import __version__
 from .application import Application, RpcFault
 from .config import Settings
+from .projects import Projects
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("koreagent_next.server")
@@ -54,17 +55,21 @@ class Hub:
 def create_app(application: Application | None = None) -> FastAPI:
     """装配本地 HTTP、WebSocket 入口及 Application 生命周期。"""
     application = application or Application()
-    hub = Hub()
-    application.broadcast = hub.broadcast
+    projects = Projects(application, Hub)
+    hub = projects.hubs["default"]
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         await application.start()
         logger.info("KoreAgent Next Host started")
         try:
+            await projects.flows["default"].load()
             yield
         finally:
-            await application.close()
+            try:
+                await projects.close()
+            finally:
+                await application.close()
 
     app = FastAPI(title="KoreAgent Next Host", version=__version__, lifespan=lifespan)
     app.state.application, app.state.hub = application, hub
@@ -78,20 +83,24 @@ def create_app(application: Application | None = None) -> FastAPI:
             "version": __version__,
         }
 
-    def require_local(request: Request) -> None:
+    async def require_local(request: Request) -> Application:
         host = request.client.host if request.client else ""
-        if host not in LOOPBACK:
+        if host not in LOOPBACK or request.url.hostname not in LOOPBACK | {"testserver"}:
             raise HTTPException(403, "forbidden")
+        try:
+            return await projects.get(request.query_params.get("project", "default"))
+        except (ValueError, OSError):
+            raise HTTPException(404, "unknown project") from None
 
     @app.get("/artifacts/{artifact_id}/content")
     async def artifact_content(artifact_id: str, request: Request) -> Response:
-        require_local(request)
+        target = await require_local(request)
         if not HEX_ID.fullmatch(artifact_id):
             raise HTTPException(404, "not found")
-        path = await application.artifact_path(artifact_id)
+        path = await target.artifact_path(artifact_id)
         if not path:
             raise HTTPException(404, "not found")
-        result = await application.artifact_get({"id": artifact_id})
+        result = await target.artifact_get({"id": artifact_id})
         artifact = result["artifact"]
         return FileResponse(
             path,
@@ -102,10 +111,10 @@ def create_app(application: Application | None = None) -> FastAPI:
 
     @app.get("/computer/screenshots/{observation_id}.png")
     async def computer_screenshot(observation_id: str, request: Request) -> Response:
-        require_local(request)
+        target = await require_local(request)
         if not HEX_ID.fullmatch(observation_id):
             raise HTTPException(404, "not found")
-        root = (application.settings.data_dir / "screenshots").resolve()
+        root = (target.settings.data_dir / "screenshots").resolve()
         path = (root / f"{observation_id}.png").resolve()
         try:
             path.relative_to(root)
@@ -115,7 +124,7 @@ def create_app(application: Application | None = None) -> FastAPI:
             raise HTTPException(404, "not found")
         return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
-    async def handle(ws: WebSocket, payload: Any) -> None:
+    async def handle(ws: WebSocket, payload: Any, pid: str) -> None:
         request_id: str | int | None = payload.get("id") if isinstance(payload, dict) else None
         if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
             await ws.send_json(
@@ -136,8 +145,8 @@ def create_app(application: Application | None = None) -> FastAPI:
                 }
             )
             return
-        fn = application.methods().get(method)
-        if fn is None:
+        fn = projects.apps[pid].methods().get(method)
+        if fn is None and not method.startswith(("project.", "workspace.", "workflow.", "engine.", "mobile.")):
             if request_id is not None:
                 await ws.send_json(
                     {
@@ -148,7 +157,7 @@ def create_app(application: Application | None = None) -> FastAPI:
                 )
             return
         try:
-            result = await fn(params)
+            result = await fn(params) if fn else await projects.call(pid, method, params)
             if request_id is not None:
                 await ws.send_json({"jsonrpc": "2.0", "id": request_id, "result": result})
         except RpcFault as exc:
@@ -158,6 +167,8 @@ def create_app(application: Application | None = None) -> FastAPI:
                     error["data"] = exc.data
                 await ws.send_json({"jsonrpc": "2.0", "id": request_id, "error": error})
         except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
             if request_id is not None:
                 await ws.send_json(
                     {
@@ -177,8 +188,25 @@ def create_app(application: Application | None = None) -> FastAPI:
                     }
                 )
 
+    async def respond(ws: WebSocket, payload: Any, pid: str) -> None:
+        with suppress(WebSocketDisconnect):
+            await handle(ws, payload, pid)
+
     @app.websocket("/rpc")
     async def rpc(ws: WebSocket) -> None:
+        origin = ws.headers.get("origin")
+        if (not ws.client or ws.client.host not in LOOPBACK or ws.url.hostname not in LOOPBACK | {"testserver"}
+                or origin not in {None, "http://127.0.0.1:5173", "http://localhost:5173", "file://"}
+                and not (origin == "null" and ws.headers.get("x-polaris-desktop") == "1")):
+            await ws.close(code=1008)
+            return
+        pid = ws.query_params.get("project", "default")
+        try:
+            await projects.get(pid)
+        except (ValueError, OSError, RuntimeError):
+            await ws.close(code=1008)
+            return
+        hub = projects.hubs[pid]
         await ws.accept()
         await hub.add(ws)
         tasks: set[asyncio.Task[Any]] = set()
@@ -196,15 +224,17 @@ def create_app(application: Application | None = None) -> FastAPI:
                         }
                     )
                     continue
-                task = asyncio.create_task(handle(ws, payload))
+                task = asyncio.create_task(respond(ws, payload, pid))
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
         except WebSocketDisconnect:
             pass
         finally:
             await hub.remove(ws)
-            for task in tasks:
+            pending = list(tasks)
+            for task in pending:
                 task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     return app
 
@@ -220,6 +250,7 @@ def main() -> None:
         host=args.host or settings.host,
         port=args.port or settings.port,
         log_level="info",
+        proxy_headers=False,
     )
 
 

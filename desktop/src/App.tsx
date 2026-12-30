@@ -1,3 +1,4 @@
+import { Workbench, WorkbenchButton } from './Workbench'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -122,6 +123,7 @@ export default function App() {
 
 function AppContent() {
   const [view, setView] = useState<View>('chat')
+  const [bench, setBench] = useState(false)
   const [palette, setPalette] = useState(false)
   const [drawer, setDrawer] = useState(false)
   const closeDrawer = useCallback(() => setDrawer(false), [])
@@ -331,8 +333,12 @@ function AppContent() {
             <PreferencesView />
           )}
         </main>
+        {bench && (
+          <Workbench chat={chat} openChat={openChat} close={() => setBench(false)} approvals={approvals} />
+        )}
       </div>
       <footer className="shell-status">
+        <WorkbenchButton active={bench} path={system.data?.workspace} toggle={() => setBench(!bench)} />
         <button onClick={() => openRun(null)} aria-current={view === 'runs' ? 'page' : undefined}>
           <Archive size={15} />
           运行记录{running.length > 0 && <b>{running.length}</b>}

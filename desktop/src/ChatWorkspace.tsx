@@ -124,6 +124,10 @@ function Composer({
   runId,
 }: Props & { welcome: boolean; running: boolean; runId?: string }) {
   const { session, creating, selected } = chat
+  const engines = useQuery({
+    queryKey: ['engines'],
+    queryFn: () => rpc.call<{ id: string; label: string; installed: boolean }[]>('engine.list'),
+  })
   const field = useRef<HTMLTextAreaElement>(null)
   const path = workspace?.split(/[\\/]/).filter(Boolean).pop()
   const canSend = connected && !creating && !running && !!session.draft.trim()
@@ -212,6 +216,22 @@ function Composer({
             <BookOpen size={17} />
             <span>记忆</span>
           </button>
+          <select
+            aria-label="执行引擎"
+            title="执行引擎 · 外部引擎仅移交文本"
+            className="engine-select"
+            value={session.engine || 'builtin'}
+            disabled={running || creating}
+            onChange={(e) => chat.setEngine(e.target.value)}
+          >
+            <option value="builtin">内置</option>
+            {engines.data?.map((e) => (
+              <option key={e.id} value={e.id} disabled={!e.installed}>
+                {e.label}
+                {e.installed ? '' : ' · 未检测到'}
+              </option>
+            ))}
+          </select>
           <button
             className="model-picker"
             aria-label="模型设置"

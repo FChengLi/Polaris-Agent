@@ -3,6 +3,7 @@ import type { Approval, Run, TraceEvent } from './types'
 
 export type Mode = Run['mode']
 export type Session = {
+  engine?: string
   draft: string
   mode: Mode
   request?: { id: number; text: string }
@@ -14,6 +15,7 @@ export type Session = {
 export const emptySession: Session = { draft: '', mode: 'normal', live: null }
 export type Sessions = Record<string, Session>
 type Action =
+  | { type: 'engine'; cid: string; engine: string }
   | { type: 'edit'; cid: string; draft: string }
   | { type: 'mode'; cid: string; mode: Mode }
   | { type: 'started'; cid: string; id: number; text: string; fromWelcome: boolean }
@@ -31,6 +33,8 @@ export function sessionsReducer(state: Sessions, action: Action): Sessions {
   const current = state[cid] ?? emptySession
   const update = (changes: Partial<Session>) => ({ ...state, [cid]: { ...current, ...changes } })
   switch (action.type) {
+    case 'engine':
+      return update({ engine: action.engine })
     case 'edit':
       return update({ draft: action.draft })
     case 'mode':
@@ -44,7 +48,10 @@ export function sessionsReducer(state: Sessions, action: Action): Sessions {
         error: undefined,
         unsent: undefined,
       })
-      if (action.fromWelcome) delete next['']
+      if (action.fromWelcome) {
+        if (state['']?.engine) next[cid].engine = state[''].engine
+        delete next['']
+      }
       return next
     }
     case 'event': {

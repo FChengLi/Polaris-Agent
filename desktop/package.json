@@ -1,7 +1,7 @@
 {
   "name": "koreagent-next-desktop",
-  "productName": "Polaris Agent",
-  "version": "0.1.0",
+  "productName": "Polaris-Agent",
+  "version": "0.2.0",
   "private": true,
   "main": "dist-electron/electron/main.js",
   "scripts": {

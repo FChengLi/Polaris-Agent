@@ -11,6 +11,14 @@
 
 这个仓库主要用来记录我的学习与实践。我会随着学习进度不定期更新，尝试新的能力，也会继续改进已有实现。目前仍是个人实验项目，功能和接口可能变化，欢迎交流、提 Issue 或分享建议。
 
+## 0.2.0 · Windows 工作台
+
+从左下角 **工作台** 打开项目、引用代码、查看 Git 差异或回退内置文件写入。每个项目都有独立会话和记忆。可以按任务创建 Git 工作树，最多并行两项，检查后再人工复核。
+
+输入框可选择外部引擎进行文本交接。Windows 工具包括手动 PowerShell、本机网页预览和受限单次审批。外部 CLI、Docker 和手机访问需要另行配置。
+
+[本版更新](CHANGELOG.md) · [使用说明与权限边界](docs/windows-workbench.md) · [分阶段计划](docs/windows-workbench-plan.md)
+
 ## 界面预览
 
 ![Polaris-Agent 深色欢迎页](docs/images/workspace-dark.png)

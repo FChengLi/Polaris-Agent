@@ -11,3 +11,4 @@ const client = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTim
 const Surface=window.location.hash==='#approval'?ApprovalWindow:App
 ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><QueryClientProvider client={client}><Surface/></QueryClientProvider></React.StrictMode>)
 
+import './bench.css'

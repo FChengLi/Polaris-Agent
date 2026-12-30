@@ -87,6 +87,20 @@ export function useConversations(notify: (message: string, tone: 'danger' | 'suc
     const text = recoverId ? '' : session.draft.trim()
     if ((!text && !recoverId) || session.request || session.live || sending.current.has(selected)) return
     sending.current.add(selected)
+    const engine = session.engine || 'builtin'
+    if (
+      !recoverId &&
+      engine !== 'builtin' &&
+      !(await confirm({
+        title: '移交给 ' + engine + '？',
+        message:
+          '当前消息、最近四条对话和任务摘要会交给本机 CLI，可能发送给其模型服务。只移交文本，请确认未包含密钥。外部工具使用自身权限，仅使用可信程序。',
+        confirmLabel: '确认移交',
+      }))
+    ) {
+      sending.current.delete(selected)
+      return
+    }
     let cid = selected
     // A blank workspace is local until its first send. Never create empty rows on startup.
     if (!cid) {
@@ -110,7 +124,14 @@ export function useConversations(notify: (message: string, tone: 'danger' | 'suc
     dispatch({ type: 'started', cid, id, text, fromWelcome: !selected })
     try {
       if (recoverId) await rpc.call('run.recover', { run_id: recoverId })
-      else await rpc.call('conversation.send', { conversation_id: cid, content: text, mode: session.mode })
+      else
+        await rpc.call('conversation.send', {
+          conversation_id: cid,
+          content: text,
+          mode: session.mode,
+          engine,
+          handoff: engine !== 'builtin',
+        })
       dispatch({ type: 'settled', cid, id })
     } catch (error) {
       const cancelled = error instanceof RpcError && error.message === 'Request cancelled'
@@ -194,6 +215,7 @@ export function useConversations(notify: (message: string, tone: 'danger' | 'suc
     open,
     edit,
     setMode,
+    setEngine: (engine: string) => dispatch({ type: 'engine', cid: selected, engine }),
     submit,
     interrupt,
     rename,
