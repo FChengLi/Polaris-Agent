@@ -1436,9 +1436,16 @@ class Application:
             "available_scopes": ["once", "run", "conversation", "global"] if self.permission_rules.signing_key else ["once"],
         }
         future = asyncio.get_running_loop().create_future()
-        self.approval_waiters[aid] = future
         try:
             await self.db.execute("INSERT INTO approvals VALUES(?,?,?,?)", (aid, dumps(approval), "pending", stamp))
+            # Only expose durable approvals. Another window can see and resolve the
+            # row during commit, before the waiting coroutine resumes.
+            self.approval_waiters[aid] = future
+            row = await self.db.fetchone("SELECT status FROM approvals WHERE id=?", (aid,))
+            if not row or row["status"] != "pending":
+                return bool(row and row["status"] == "approved")
+            if future.done():
+                return await future
             await self.broadcast("approval.required", approval)
             if run_record:
                 await self._event(

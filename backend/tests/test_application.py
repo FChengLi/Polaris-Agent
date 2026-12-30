@@ -62,6 +62,29 @@ async def test_task_tools_respect_conversation_and_plan_decision(app):
     assert sum(isinstance(item, RpcFault) for item in decisions) == 1
 
 
+async def test_approval_is_durable_before_registration_and_early_decisions_are_observed(app, monkeypatch):
+    execute = app.db.execute
+    events = []
+
+    async def capture(method, params):
+        events.append(method)
+
+    async def resolve_during_insert(sql, args=()):
+        if not sql.startswith("INSERT INTO approvals"):
+            return await execute(sql, args)
+        assert args[0] not in app.approval_waiters
+        await execute(sql, args)
+        await app.approval_approve({"approval_id": args[0]})
+
+    monkeypatch.setattr(app, "broadcast", capture)
+    monkeypatch.setattr(app.db, "execute", resolve_during_insert)
+    run = await app._new_run("a", "write", "normal")
+    decision = await asyncio.wait_for(app._request_approval(run["id"], "call", {"tool_name": "write_file"}, "test"), 5)
+    assert decision is True
+    assert "approval.required" not in events
+    assert not app.approval_waiters
+
+
 async def test_parallel_approval_windows_create_one_rule(app):
     app.permission_rules.signing_key = b"test-only"
     for cid in ("a", "b"):
