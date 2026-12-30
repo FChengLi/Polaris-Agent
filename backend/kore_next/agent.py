@@ -203,13 +203,11 @@ TOOLS.extend(
         ),
         _definition(
             "task_update",
-            "Update task state, facts or steps.",
+            "Update state, facts or steps for a confirmed task in this conversation.",
             {
                 "task_id": {"type": "string"},
                 "status": {"type": "string"},
                 "description": {"type": "string"},
-                "constraints": {"type": "array", "items": {"type": "string"}},
-                "success_criteria": {"type": "array", "items": {"type": "string"}},
                 "state": {"type": "array"},
                 "key_facts": {"type": "array"},
                 "steps": {"type": "array", "items": {"type": "object"}},
@@ -217,7 +215,7 @@ TOOLS.extend(
             ["task_id"],
         ),
         _definition("task_get", "Read a tracked task.", {"task_id": {"type": "string"}}, ["task_id"]),
-        _definition("task_list", "List tracked tasks.", {"status": {"type": "string"}, "limit": {"type": "integer"}}),
+        _definition("task_list", "List tasks in this conversation.", {"status": {"type": "string"}, "limit": {"type": "integer"}}),
         _definition("wiki_search", "Search reviewed project Wiki entries.", {"query": {"type": "string"}, "limit": {"type": "integer"}}, ["query"]),
         _definition("wiki_read", "Read one reviewed project Wiki entry.", {"entry_id": {"type": "string"}}, ["entry_id"]),
         _definition(

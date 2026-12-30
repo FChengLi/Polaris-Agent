@@ -28,6 +28,109 @@ async def app(tmp_path, monkeypatch):
     await application.close()
 
 
+async def test_search_title_or_message_before_limit(app):
+    first = (await app.conversation_create({"title": "Budget"}))["conversation"]["id"]
+    await app._add_message(first, {"role": "user", "content": "雪 20%_off"})
+    await app.conversation_create({"title": "Other"})
+    for term in ("budget", "雪", "%_"):
+        found = (await app.conversation_list({"query": term, "limit": 1}))["conversations"]
+        assert [(row["id"], row["message_count"]) for row in found] == [(first, 1)]
+    assert (await app.conversation_list({"query": "_x"}))["conversations"] == []
+
+
+async def test_task_tools_respect_conversation_and_plan_decision(app):
+    run = await app._new_run("a", "plan", "plan")
+    plan = await app._create_plan_task(run, "1、整理文件\n10. 核对数量")
+    assert [step["title"] for step in plan["steps"]] == ["整理文件", "核对数量"]
+    await app.task_service.create(title="B", goal="other", conversation_id="b")
+    await app.task_service.create(title="A", goal="active", conversation_id="a")
+    args = {"run_id": run["id"], "mode": "normal"}
+    result = await app.tool_call("task_list", {"limit": 1, "status": "pending"}, **args)
+    assert result["tasks"] == [plan]
+    with pytest.raises(ValueError, match="user decision"):
+        await app.tool_call("task_update", {"task_id": plan["id"], "status": "active"}, **args)
+    for owner in ("b", None):
+        other = await app._new_run(owner, "other", "normal")
+        args["run_id"] = other["id"]
+        assert (await app.tool_call("task_list", {"status": "pending"}, **args))["count"] == 0
+        for name in ("task_get", "task_update"):
+            with pytest.raises(ValueError, match="task not found"):
+                await app.tool_call(name, {"task_id": plan["id"]}, **args)
+    decisions = await asyncio.gather(
+        app.task_plan_accept({"task_id": plan["id"]}), app.task_plan_reject({"task_id": plan["id"]}), return_exceptions=True,
+    )
+    assert sum(isinstance(item, RpcFault) for item in decisions) == 1
+
+
+async def test_parallel_approval_windows_create_one_rule(app):
+    app.permission_rules.signing_key = b"test-only"
+    for cid in ("a", "b"):
+        approval = {"id": cid, "conversation_id": cid, "run_id": "r" + cid, "status": "pending", "tool_name": "test"}
+        approval["ui_scope"] = "desktop" if cid == "a" else "sandbox"
+        await app.db.execute("INSERT INTO approvals VALUES(?,?,?,?)", (cid, dumps(approval), "pending", now()))
+    filters = {"conversation_id": "a", "status": "pending", "limit": 1}
+    assert (await app.approval_list(filters))["approvals"][0]["id"] == "a"
+    assert (await app.approval_list({**filters, "run_id": "rb"}))["approvals"] == []
+    assert (await app.approval_list({"ui_scope": "desktop", "limit": 1}))["approvals"][0]["id"] == "a"
+    params = {"approval_id": "a", "scope": "conversation"}
+    results = await asyncio.gather(app.approval_approve(params), app.approval_deny(params), return_exceptions=True)
+    assert sum(isinstance(item, RpcFault) for item in results) == 1
+    rules = await app.db.fetchall("SELECT scope_id,effect FROM permission_rules")
+    assert len(rules) == 1 and rules[0]["scope_id"] == "a"
+    status = (await app.approval_get(params))["approval"]["status"]
+    assert rules[0]["effect"] == ("allow" if status == "approved" else "deny")
+
+
+async def test_simultaneous_events_keep_a_unique_sequence(app):
+    run = await app._new_run("c", "events", "normal")
+    events = await asyncio.gather(*(app._event(run, "tool_result", step=n) for n in range(8)))
+    assert sorted(event["sequence"] for event in events) == list(range(1, 9))
+    assert (await app.run_list({"conversation_id": "c"}))["runs"][0]["is_active"] is False
+
+
+async def test_interrupt_closes_approval_and_only_locks_its_own_conversation(app, monkeypatch):
+    ready = asyncio.Event()
+    statuses = []
+
+    async def capture(method, params):
+        if method == "approval.required":
+            ready.set()
+        if method == "run.status":
+            statuses.append(params)
+
+    async def complete(_model, messages, *_args, **_kwargs):
+        if messages[-1]["content"] == "wait":
+            await app._request_approval(statuses[0]["run_id"], "call", {"tool_name": "write_file"}, "test")
+        return ModelReply(content="ok", reasoning=None, tool_calls=[], usage={})
+
+    async def skip(*_args):
+        pass
+
+    monkeypatch.setattr(app, "broadcast", capture)
+    monkeypatch.setattr(app, "_post_run", skip)
+    monkeypatch.setattr("kore_next.application.ModelClient.complete", complete)
+    a, b = [(await app.conversation_create({}))["conversation"]["id"] for _ in range(2)]
+    request = {"conversation_id": a, "content": "wait"}
+    sending = asyncio.create_task(app.conversation_send(request))
+    await asyncio.wait_for(ready.wait(), 5)
+    assert (await app.run_list(request))["runs"][0]["is_active"] is True
+    with pytest.raises(RpcFault, match="正在运行"):
+        await app.conversation_send(request)
+    with pytest.raises(RpcFault, match="正在运行"):
+        await app.conversation_delete(request)
+    assert (await app.conversation_send({"conversation_id": b, "content": "second"}))["content"] == "ok"
+    run_id = statuses[0]["run_id"]
+    result = await app.run_interrupt({"run_id": run_id})
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+    assert result["run"]["status"] == "interrupted"
+    assert [s["status"] for s in statuses if s["conversation_id"] == a] == ["running", "interrupted"]
+    assert not app.approval_waiters
+    assert (await app.approval_list({"run_id": run_id}))["approvals"][0]["status"] == "cancelled"
+    assert len((await app.conversation_get(request))["messages"]) == 1
+    await app.conversation_delete(request)
+
+
 def test_rpc_contract_contains_expected_methods(app):
     expected = {
         "approval.approve",

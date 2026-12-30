@@ -489,6 +489,21 @@ def test_computer_guard_stops_repeated_failures_and_stale_observations():
                 stagnant.record(run_id="r2", tool_name="computer_observe", success=True, output=observation, error=None)
 
 
+async def test_context_filters_by_owner_and_state_before_limiting(database: Database):
+    tasks = TaskService(database)
+    await tasks.create(title="visible", goal="keep", conversation_id="a", status="blocked")
+    await tasks.create(title="unowned", goal="automation")
+    await database.execute(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<105) "
+        "INSERT INTO tasks SELECT n,?,? FROM seq",
+        (dumps({"owner_conversation_id": "a", "status": "completed"}), now()),
+    )
+    assert "visible" in await tasks.active_context("a")
+    assert "unowned" not in await tasks.active_context("a")
+    assert "visible" not in await tasks.active_context(None)
+    assert "unowned" in await tasks.active_context(None)
+
+
 async def test_task_listing_can_be_scoped_to_a_conversation(database: Database):
     service = TaskService(database)
     first = await service.create(title="First", goal="A", conversation_id="conversation-a")

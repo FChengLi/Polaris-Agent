@@ -22,14 +22,30 @@ class TaskService:
         status: str | None = None,
         conversation_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        rows = await self.db.fetchall("SELECT data_json FROM tasks ORDER BY updated_at DESC LIMIT ?", (limit,))
-        tasks = [loads(row["data_json"], {}) for row in rows]
-        return [
-            task
-            for task in tasks
-            if (status is None or task.get("status") == status)
-            and (conversation_id is None or task.get("owner_conversation_id") == conversation_id)
-        ]
+        return await self._select(limit, (status,) if status else (), conversation_id, scoped=conversation_id is not None)
+
+    async def for_conversation(
+        self, conversation_id: str | None, *, limit: int = 100, status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        # A run without a conversation can only see unowned tasks. The global RPC uses list().
+        return await self._select(limit, (status,) if status else (), conversation_id, scoped=True)
+
+    async def _select(
+        self, limit: int, statuses: tuple[str, ...], conversation_id: str | None, *, scoped: bool,
+    ) -> list[dict[str, Any]]:
+        clauses, values = [], []
+        if scoped:
+            clauses.append("json_extract(data_json,'$.owner_conversation_id') IS ?")
+            values.append(conversation_id)
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            clauses.append(f"json_extract(data_json,'$.status') IN ({placeholders})")
+            values.extend(statuses)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        rows = await self.db.fetchall(
+            f"SELECT data_json FROM tasks{where} ORDER BY updated_at DESC,rowid DESC LIMIT ?", (*values, limit),
+        )
+        return [loads(row["data_json"], {}) for row in rows]
 
     async def get(self, task_id: str) -> dict[str, Any]:
         row = await self.db.fetchone("SELECT data_json FROM tasks WHERE id=?", (task_id,))
@@ -93,6 +109,8 @@ class TaskService:
 
     async def update(self, task_id: str, changes: dict[str, Any], *, run_id: str | None = None) -> dict[str, Any]:
         task = await self.get(task_id)
+        if task["status"] == "pending":
+            raise ValueError("Task plan requires a user decision")
         for key in ("goal", "constraints", "success_criteria"):
             if key in changes and changes[key] != task.get(key, [] if key != "goal" else ""):
                 raise ValueError("Task Spec changes require explicit user revision")
@@ -101,7 +119,7 @@ class TaskService:
                 task[key] = changes[key]
         if "status" in changes:
             status = str(changes["status"])
-            if status not in TASK_STATUSES:
+            if status not in TASK_STATUSES or status == "pending":
                 raise ValueError("invalid task status")
             task["status"] = status
             task["completed_at"] = now() if status == "completed" else None
@@ -149,16 +167,11 @@ class TaskService:
         return task
 
     async def active_context(self, conversation_id: str | None, *, run_id: str | None = None) -> str:
-        tasks = await self.list(limit=100)
-        active = [
-            task
-            for task in tasks
-            if task.get("status") in {"active", "blocked"} and (conversation_id is None or task.get("owner_conversation_id") == conversation_id)
-        ]
+        active = await self._select(3, ("active", "blocked"), conversation_id, scoped=True)
         if not active:
             return ""
         lines = []
-        for task in active[:3]:
+        for task in active:
             changed = False
             if run_id and run_id not in task.get("run_ids", []):
                 task.setdefault("run_ids", []).append(run_id)
@@ -167,6 +180,7 @@ class TaskService:
                 task.setdefault("spec_bindings", {})[run_id] = int(task.get("spec_revision", 1))
                 changed = True
             if changed:
+                task["revision"] = int(task.get("revision", 1)) + 1
                 task["updated_at"] = now()
                 await self._save(task)
             bound_revision = task.get("spec_bindings", {}).get(run_id, task.get("spec_revision", 1)) if run_id else task.get("spec_revision", 1)
@@ -187,10 +201,15 @@ class TaskService:
         return "\n".join(lines)
 
     async def _save(self, task: dict[str, Any]) -> None:
-        await self.db.execute(
-            "UPDATE tasks SET data_json=?,updated_at=? WHERE id=?",
-            (dumps(task), task["updated_at"], task["id"]),
-        )
+        # Compare revisions so two windows cannot decide the same plan or overwrite a newer spec.
+        async with self.db.connect() as db:
+            cursor = await db.execute(
+                "UPDATE tasks SET data_json=?,updated_at=? WHERE id=? AND COALESCE(json_extract(data_json,'$.revision'),1)=?",
+                (dumps(task), task["updated_at"], task["id"], task["revision"] - 1),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Task changed, refresh before retrying")
+            await db.commit()
 
     @staticmethod
     def _merge_steps(existing: list[dict[str, Any]], incoming: Any) -> list[dict[str, Any]]:

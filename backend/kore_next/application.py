@@ -8,7 +8,8 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -88,6 +89,8 @@ class Application:
         self.broadcast: Broadcaster = self._noop
         self.approval_waiters: dict[str, asyncio.Future[bool]] = {}
         self.running: dict[str, asyncio.Task[Any]] = {}
+        self._busy_conversations: set[str] = set()
+        self._interrupting: set[str] = set()
         self.background_tasks: set[asyncio.Task[Any]] = set()
         self.triggering_automations: set[str] = set()
         self.automation_task: asyncio.Task[Any] | None = None
@@ -366,10 +369,20 @@ class Application:
 
     async def conversation_list(self, params: dict[str, Any]) -> dict[str, Any]:
         limit = max(1, min(int(params.get("limit", 50)), 200))
+        query = str(params.get("query") or "").strip()
+        where, values = "", ()
+        if query:
+            # Literal substring matching also handles one-character Chinese queries and '%'/'_'.
+            where = (
+                "WHERE instr(lower(c.title),lower(?)) OR EXISTS ("
+                "SELECT 1 FROM messages m WHERE m.conversation_id=c.id "
+                "AND m.role IN ('user','assistant') AND instr(lower(m.content),lower(?))) "
+            )
+            values = (query, query)
         rows = await self.db.fetchall(
-            "SELECT c.*,COUNT(m.id) AS n FROM conversations c LEFT JOIN messages m ON m.conversation_id=c.id "
-            "GROUP BY c.id ORDER BY c.updated_at DESC LIMIT ?",
-            (limit,),
+            "SELECT c.*,(SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS n "
+            f"FROM conversations c {where}ORDER BY c.updated_at DESC,c.rowid DESC LIMIT ?",
+            (*values, limit),
         )
         return {"conversations": [self._conversation(r, r["n"]) for r in rows]}
 
@@ -434,12 +447,29 @@ class Application:
         )
         await self._require_conversation(cid)
         await self.db.execute("UPDATE conversations SET title=?,updated_at=? WHERE id=?", (title, now(), cid))
-        return (await self.conversation_get({"conversation_id": cid})) | {"messages": []}
+        row = await self._require_conversation(cid)
+        count = await self.db.fetchone("SELECT COUNT(*) AS n FROM messages WHERE conversation_id=?", (cid,))
+        return {"conversation": self._conversation(row, count["n"]), "messages": []}
+
+    @contextmanager
+    def _reserve_conversation(self, cid: str | None) -> Iterator[None]:
+        # Reserve before the first await so concurrent RPCs cannot interleave history writes.
+        if not cid:
+            yield
+            return
+        if cid in self._busy_conversations:
+            raise RpcFault(-32001, "当前会话正在运行，请等待完成或先停止运行")
+        self._busy_conversations.add(cid)
+        try:
+            yield
+        finally:
+            self._busy_conversations.discard(cid)
 
     async def conversation_delete(self, params: dict[str, Any]) -> dict[str, bool]:
         cid = str(required(params, "conversation_id"))
-        await self._require_conversation(cid)
-        await self.db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+        with self._reserve_conversation(cid):
+            await self._require_conversation(cid)
+            await self.db.execute("DELETE FROM conversations WHERE id=?", (cid,))
         return {"deleted": True}
 
     async def _require_conversation(self, cid: str) -> Any:
@@ -542,15 +572,13 @@ class Application:
                 "UPDATE automation_occurrences SET state=? WHERE run_id=?",
                 (run["status"], run["id"]),
             )
-        await self.broadcast("run.status", {"run_id": run["id"], "status": run["status"]})
+        await self.broadcast("run.status", {"run_id": run["id"], "conversation_id": run["conversation_id"], "status": run["status"]})
 
     async def _event(self, run: dict[str, Any], kind: str, **data: Any) -> dict[str, Any]:
-        row = await self.db.fetchone("SELECT COALESCE(MAX(sequence),0)+1 AS n FROM events WHERE run_id=?", (run["id"],))
         event = {
             "event_id": uid(),
             "run_id": run["id"],
             "conversation_id": run["conversation_id"],
-            "sequence": row["n"],
             "type": kind,
             "event_time": now(),
             "step": data.pop("step", None),
@@ -558,17 +586,15 @@ class Application:
             "model": self.settings.model,
             **data,
         }
-        await self.db.execute(
-            "INSERT INTO events VALUES(?,?,?,?,?,?)",
-            (
-                event["event_id"],
-                run["id"],
-                event["sequence"],
-                kind,
-                event["event_time"],
-                dumps(event),
-            ),
-        )
+        async with self.db.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute("SELECT COALESCE(MAX(sequence),0)+1 AS n FROM events WHERE run_id=?", (run["id"],))
+            event["sequence"] = (await cursor.fetchone())["n"]
+            await db.execute(
+                "INSERT INTO events VALUES(?,?,?,?,?,?)",
+                (event["event_id"], run["id"], event["sequence"], kind, event["event_time"], dumps(event)),
+            )
+            await db.commit()
         # Keep the full model request in the durable log without flooding the UI.
         broadcast_event = {key: value for key, value in event.items() if key != "request"} if kind == "model_request" else event
         await self.broadcast("agent.event", broadcast_event)
@@ -579,15 +605,11 @@ class Application:
         mode = str(params.get("mode", "normal"))
         if mode not in {"normal", "plan"}:
             raise RpcFault(-32602, "mode must be normal or plan")
-        await self._require_conversation(cid)
-        await self._add_message(cid, {"role": "user", "content": content})
-        run = await self._new_run(cid, content, mode)
-        task = asyncio.create_task(self._execute_run(run))
-        self.running[run["id"]] = task
-        try:
-            result = await task
-        finally:
-            self.running.pop(run["id"], None)
+        with self._reserve_conversation(cid):
+            await self._require_conversation(cid)
+            await self._add_message(cid, {"role": "user", "content": content})
+            run = await self._new_run(cid, content, mode)
+            result = await self._run_interactive(run)
         return {
             "conversation_id": cid,
             "content": result["final_message"].get("content"),
@@ -595,6 +617,14 @@ class Application:
             "result": result,
             "plan_task_id": result.get("plan_task_id"),
         }
+
+    async def _run_interactive(self, run: dict[str, Any], state: dict[str, Any] | None = None) -> dict[str, Any]:
+        task = asyncio.create_task(self._execute_run(run, state))
+        self.running[run["id"]] = task
+        try:
+            return await task
+        finally:
+            self.running.pop(run["id"], None)
 
     async def _active_model_config(self) -> dict[str, Any]:
         saved = await self.db.get_json("model_settings", {})
@@ -605,9 +635,9 @@ class Application:
     async def _execute_run(self, run: dict[str, Any], recovery_state: dict[str, Any] | None = None) -> dict[str, Any]:
         # 新 Run 从会话历史组装上下文；恢复 Run 则从检查点继续，沿用已消耗的预算。
         run.update(status="running", started_at=now(), updated_at=now())
-        await self._save_run(run)
-        await self._event(run, "agent_started", message=None, tool_call=None, tool_result=None, usage=None)
         try:
+            await self._save_run(run)
+            await self._event(run, "agent_started", message=None, tool_call=None, tool_result=None, usage=None)
             model_config = await self._active_model_config()
             model = ModelClient(self.settings, model_config)
             if recovery_state:
@@ -1022,8 +1052,6 @@ class Application:
                     f"Maximum step limit ({self.settings.max_steps}) reached",
                     stop_reason="max_steps",
                 )
-            run.update(status="completed", updated_at=now(), completed_at=now(), stop_reason="completed")
-            await self._save_run(run)
             final_message = {
                 "role": "assistant",
                 "content": final,
@@ -1045,6 +1073,8 @@ class Application:
                 plan_task_id = task["id"]
                 result["plan_task_id"] = plan_task_id
                 final_message["content"] = final + "\n\n计划已保存，等待你确认后执行。"
+            run.update(status="completed", updated_at=now(), completed_at=now(), stop_reason="completed")
+            await self._save_run(run)
             await self._event(
                 run,
                 "agent_completed",
@@ -1059,7 +1089,8 @@ class Application:
             self._track_background(post_run)
             return result
         except asyncio.CancelledError:
-            run.update(status="cancelled", updated_at=now(), completed_at=now(), stop_reason="cancelled")
+            status = "interrupted" if run["id"] in self._interrupting else "cancelled"
+            run.update(status=status, updated_at=now(), completed_at=now(), stop_reason=status)
             await self._save_run(run)
             raise
         except Exception as exc:
@@ -1255,8 +1286,8 @@ class Application:
             clean = line.strip()
             if clean.startswith(("- ", "* ")):
                 steps.append({"title": clean[2:].strip()})
-            elif len(clean) > 3 and clean[0].isdigit() and clean[1:3] in {". ", "、"}:
-                steps.append({"title": clean[3:].strip()})
+            elif match := re.match(r"^\d+(?:[.)]\s+|、\s*)(.+)$", clean):
+                steps.append({"title": match.group(1).strip()})
         if not steps:
             steps = [{"title": "按已确认的计划完成目标", "description": content[:4_000]}]
         return await self.task_service.create(
@@ -1282,8 +1313,11 @@ class Application:
             values.append(params["status"])
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         values.append(max(1, min(int(params.get("limit", 100)), 500)))
-        rows = await self.db.fetchall(f"SELECT * FROM runs{where} ORDER BY created_at DESC LIMIT ?", tuple(values))
-        return {"runs": [self._run(r) for r in rows]}
+        rows = await self.db.fetchall(f"SELECT * FROM runs{where} ORDER BY created_at DESC,rowid DESC LIMIT ?", tuple(values))
+        return {"runs": [
+            {**self._run(row), "is_active": row["id"] in self.running and not self.running[row["id"]].done()}
+            for row in rows
+        ]}
 
     async def run_get(self, params: dict[str, Any]) -> dict[str, Any]:
         row = await self.db.fetchone("SELECT * FROM runs WHERE id=?", (str(required(params, "run_id")),))
@@ -1292,23 +1326,31 @@ class Application:
         return {"run": self._run(row)}
 
     async def run_cancel(self, params: dict[str, Any]) -> dict[str, Any]:
+        return await self._stop_run(params, interrupt=False)
+
+    async def run_interrupt(self, params: dict[str, Any]) -> dict[str, Any]:
+        return await self._stop_run(params, interrupt=True)
+
+    async def _stop_run(self, params: dict[str, Any], *, interrupt: bool) -> dict[str, Any]:
         rid = str(required(params, "run_id"))
         task = self.running.get(rid)
         if task and not task.done():
-            task.cancel()
+            if not task.cancelling():
+                if interrupt:
+                    self._interrupting.add(rid)
+                task.cancel()
             try:
                 await task
             except (asyncio.CancelledError, RpcFault):
                 pass
-        return await self.run_get({"run_id": rid})
-
-    async def run_interrupt(self, params: dict[str, Any]) -> dict[str, Any]:
-        result = await self.run_cancel(params)
-        if result["run"]["status"] == "cancelled":
-            await self.db.execute(
-                "UPDATE runs SET status='interrupted',stop_reason='interrupted' WHERE id=?",
-                (result["run"]["id"],),
-            )
+            finally:
+                self._interrupting.discard(rid)
+            # A task cancelled before its coroutine starts cannot run its own cleanup.
+            run = (await self.run_get(params))["run"]
+            if task.cancelled() and run["status"] == "pending":
+                status = "interrupted" if interrupt else "cancelled"
+                run.update(status=status, updated_at=now(), completed_at=now(), stop_reason=status)
+                await self._save_run(run)
         return await self.run_get(params)
 
     async def run_recover(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1319,19 +1361,14 @@ class Application:
         checkpoint = await self.checkpoints.get(old["id"])
         if checkpoint is None:
             raise RpcFault(-32001, "Run has no recoverable checkpoint")
-        run = await self._new_run(
-            old["conversation_id"],
-            old["user_message"],
-            old["mode"],
-            recovered_from_run_id=old["id"],
-        )
-        await self.checkpoints.clone(old["id"], run["id"])
-        task = asyncio.create_task(self._execute_run(run, checkpoint["state"]))
-        self.running[run["id"]] = task
-        try:
-            result = await task
-        finally:
-            self.running.pop(run["id"], None)
+        with self._reserve_conversation(old["conversation_id"]):
+            if old["conversation_id"]:
+                await self._require_conversation(old["conversation_id"])
+            run = await self._new_run(
+                old["conversation_id"], old["user_message"], old["mode"], recovered_from_run_id=old["id"],
+            )
+            await self.checkpoints.clone(old["id"], run["id"])
+            result = await self._run_interactive(run, checkpoint["state"])
         return {"recovered_from_run_id": old["id"], "run": run, "result": result}
 
     async def trace_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1369,9 +1406,10 @@ class Application:
         stamp, aid = now(), uid()
         tool_name = str(arguments.get("tool_name") or ("computer" if reason.startswith("执行电脑操作") else "tool"))
         try:
-            conversation_id = (await self.run_get({"run_id": run_id}))["run"].get("conversation_id")
+            run_record = (await self.run_get({"run_id": run_id}))["run"]
         except RpcFault:
-            conversation_id = None
+            run_record = None
+        conversation_id = run_record.get("conversation_id") if run_record else None
         verdict = await self.permission_rules.evaluate(
             tool_name=tool_name,
             conversation_id=conversation_id,
@@ -1397,28 +1435,21 @@ class Application:
             "matched_rule_id": None,
             "available_scopes": ["once", "run", "conversation", "global"] if self.permission_rules.signing_key else ["once"],
         }
-        await self.db.execute("INSERT INTO approvals VALUES(?,?,?,?)", (aid, dumps(approval), "pending", stamp))
         future = asyncio.get_running_loop().create_future()
         self.approval_waiters[aid] = future
-        await self.broadcast("approval.required", approval)
         try:
-            run_record = (await self.run_get({"run_id": run_id}))["run"]
-            await self._event(
-                run_record,
-                "approval_requested",
-                message=None,
-                tool_call=None,
-                tool_result=None,
-                usage=None,
-                approval_id=aid,
-                tool_name=tool_name,
-            )
-        except RpcFault:
-            pass
-        try:
+            await self.db.execute("INSERT INTO approvals VALUES(?,?,?,?)", (aid, dumps(approval), "pending", stamp))
+            await self.broadcast("approval.required", approval)
+            if run_record:
+                await self._event(
+                    run_record, "approval_requested", message=None, tool_call=None, tool_result=None,
+                    usage=None, approval_id=aid, tool_name=tool_name,
+                )
             return await future
         finally:
             self.approval_waiters.pop(aid, None)
+            if run_record and (not future.done() or future.cancelled()):
+                await self._cancel_approval(aid)
 
     async def _cancel_approval(self, approval_id: str) -> None:
         try:
@@ -1428,24 +1459,27 @@ class Application:
         if approval.get("status") != "pending":
             return
         approval.update(status="cancelled", resolved_at=now())
-        await self.db.execute(
-            "UPDATE approvals SET data_json=?,status=? WHERE id=?",
-            (dumps(approval), "cancelled", approval_id),
-        )
-        await self.broadcast("approval.resolved", approval)
+        async with self.db.connect() as db:
+            cursor = await db.execute(
+                "UPDATE approvals SET data_json=?,status=? WHERE id=? AND status='pending'",
+                (dumps(approval), "cancelled", approval_id),
+            )
+            await db.commit()
+        if cursor.rowcount:
+            await self.broadcast("approval.resolved", approval)
 
     async def approval_list(self, params: dict[str, Any]) -> dict[str, Any]:
-        status = params.get("status")
-        if status:
-            rows = await self.db.fetchall(
-                "SELECT data_json FROM approvals WHERE status=? ORDER BY created_at DESC LIMIT ?",
-                (status, int(params.get("limit", 50))),
-            )
-        else:
-            rows = await self.db.fetchall(
-                "SELECT data_json FROM approvals ORDER BY created_at DESC LIMIT ?",
-                (int(params.get("limit", 50)),),
-            )
+        clauses, values = [], []
+        for key in ("status", "conversation_id", "run_id", "ui_scope"):
+            if params.get(key):
+                field = "status" if key == "status" else f"json_extract(data_json,'$.{key}')"
+                clauses.append(f"{field}=?")
+                values.append(params[key])
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        limit = max(1, min(int(params.get("limit", 50)), 500))
+        rows = await self.db.fetchall(
+            f"SELECT data_json FROM approvals{where} ORDER BY created_at DESC,rowid DESC LIMIT ?", (*values, limit),
+        )
         return {"approvals": [loads(r["data_json"], {}) for r in rows]}
 
     async def approval_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1462,7 +1496,7 @@ class Application:
             raise RpcFault(-32602, "scope must be once, run, conversation, or global")
         if scope != "once" and self.permission_rules.signing_key is None:
             raise RpcFault(-32001, "Persistent approval rules require an OS-protected signing key")
-        rule = None
+        scope_id = None
         if scope != "once":
             # Persistent decisions are bound to the exact tool arguments and the
             # chosen scope; an edited command must be approved separately.
@@ -1473,24 +1507,26 @@ class Application:
             }[scope]
             if not scope_id:
                 raise RpcFault(-32602, f"{scope} scope is unavailable for this approval")
-            rule = await self.permission_rules.add(
-                tool_name=str(approval.get("tool_name") or "tool"),
-                effect="allow" if decision else "deny",
-                scope=scope,
-                scope_id=scope_id,
-                arguments=approval.get("arguments") or {},
-                description=str(approval.get("reason") or "User decision"),
+        # The inline prompt and desktop window can race. Claim the decision and write
+        # its optional rule in one transaction so the losing action has no side effects.
+        async with self.db.connect() as db:
+            approval.update(status="approved" if decision else "denied", resolved_at=now(), resolution_scope=scope)
+            cursor = await db.execute(
+                "UPDATE approvals SET status=? WHERE id=? AND status='pending'", (approval["status"], aid),
             )
-        approval.update(
-            status="approved" if decision else "denied",
-            resolved_at=now(),
-            resolution_scope=scope,
-            created_rule_id=rule["id"] if rule else None,
-        )
-        await self.db.execute(
-            "UPDATE approvals SET data_json=?,status=? WHERE id=?",
-            (dumps(approval), approval["status"], aid),
-        )
+            if cursor.rowcount != 1:
+                raise RpcFault(-32001, "Approval is already resolved")
+            rule = None
+            if scope_id:
+                rule = await self.permission_rules.add(
+                    tool_name=str(approval.get("tool_name") or "tool"),
+                    effect="allow" if decision else "deny",
+                    scope=scope, scope_id=scope_id, arguments=approval.get("arguments") or {},
+                    description=str(approval.get("reason") or "User decision"), transaction=db,
+                )
+            approval["created_rule_id"] = rule["id"] if rule else None
+            await db.execute("UPDATE approvals SET data_json=? WHERE id=?", (dumps(approval), aid))
+            await db.commit()
         waiter = self.approval_waiters.get(aid)
         if waiter and not waiter.done():
             waiter.set_result(decision)
@@ -2104,20 +2140,22 @@ class Application:
                 status="pending" if mode == "plan" else "active",
             )
             return {"task": task}
-        if name == "task_update":
+        if name in {"task_get", "task_update"}:
             task_id = str(required(arguments, "task_id"))
-            changes = {key: value for key, value in arguments.items() if key != "task_id"}
             try:
-                return {"task": await self.task_service.update(task_id, changes, run_id=run_id)}
+                task = await self.task_service.get(task_id)
             except KeyError as exc:
                 raise ValueError("task not found") from exc
-        if name == "task_get":
-            try:
-                return {"task": await self.task_service.get(str(required(arguments, "task_id")))}
-            except KeyError as exc:
-                raise ValueError("task not found") from exc
+            if task.get("owner_conversation_id") != conversation_id:
+                raise ValueError("task not found")
+            if name == "task_update":
+                changes = {key: value for key, value in arguments.items() if key != "task_id"}
+                task = await self.task_service.update(task_id, changes, run_id=run_id)
+            return {"task": task}
         if name == "task_list":
-            tasks = await self.task_service.list(limit=max(1, min(int(arguments.get("limit", 100)), 500)), status=arguments.get("status"))
+            tasks = await self.task_service.for_conversation(
+                conversation_id, limit=max(1, min(int(arguments.get("limit", 100)), 500)), status=arguments.get("status"),
+            )
             return {"tasks": tasks, "count": len(tasks)}
         if name in {"skill_read", "skill_resource_read"}:
             skill_name = str(required(arguments, "name"))

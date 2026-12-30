@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+import aiosqlite
+
 from .database import Database
 from .util import dumps, now, uid
 
@@ -92,6 +94,7 @@ class PermissionRuleStore:
         scope_id: str,
         arguments: dict[str, Any],
         description: str,
+        transaction: aiosqlite.Connection | None = None,
     ) -> dict[str, Any]:
         if effect not in {"allow", "deny"}:
             raise ValueError("permission effect must be allow or deny")
@@ -108,7 +111,8 @@ class PermissionRuleStore:
             "description": description,
             "created_at": now(),
         }
-        await self.db.execute(
+        writer = transaction if transaction is not None else self.db
+        await writer.execute(
             "INSERT INTO permission_rules(id,tool_name,effect,scope,scope_id,matcher_json,description,created_at) "
             "VALUES(?,?,?,?,?,?,?,?)",
             (

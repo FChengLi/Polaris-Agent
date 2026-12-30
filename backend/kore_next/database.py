@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS tasks(
 CREATE TABLE IF NOT EXISTS approvals(
  id TEXT PRIMARY KEY, data_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id,id);
+CREATE INDEX IF NOT EXISTS idx_runs_conversation ON runs(conversation_id,created_at);
+CREATE INDEX IF NOT EXISTS idx_events_sequence ON events(run_id,sequence);
+CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(json_extract(data_json,'$.owner_conversation_id'),updated_at);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status,created_at);
 CREATE TABLE IF NOT EXISTS artifacts(
  id TEXT PRIMARY KEY, data_json TEXT NOT NULL, created_at TEXT NOT NULL
 );
