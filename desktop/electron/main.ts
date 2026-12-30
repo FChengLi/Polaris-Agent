@@ -1,7 +1,7 @@
 import { app, BrowserWindow, Menu, Notification, ipcMain, nativeTheme, shell } from 'electron'
 import path from 'node:path'
 
-app.setName('Polaris Agent')
+app.setName('Polaris-Agent')
 // Preserve the existing Chromium profile when changing the visible product name.
 app.setPath('userData', path.join(app.getPath('appData'), 'KoreAgent Next'))
 if (process.platform === 'win32') app.setAppUserModelId('com.polaris.agent')
@@ -16,13 +16,13 @@ function surfaceUrl(hash = '') {
 function createWindow() {
   const windowsChrome = process.platform === 'win32'
   const titleBarColors = () => ({
-    color: nativeTheme.shouldUseDarkColors ? '#141820' : '#f3f5f8',
+    color: nativeTheme.shouldUseDarkColors ? '#1d2634' : '#f3f5f8',
     symbolColor: nativeTheme.shouldUseDarkColors ? '#e9edf5' : '#263141',
     height: 36,
   })
   const win = new BrowserWindow({
-    width: 1440, height: 900, minWidth: 980, minHeight: 650, title: 'Polaris Agent',
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#141820' : '#f3f5f8', icon: windowIcon,
+    width: 1440, height: 900, minWidth: 980, minHeight: 650, title: 'Polaris-Agent',
+    backgroundColor: titleBarColors().color, icon: windowIcon,
     ...(windowsChrome ? { titleBarStyle: 'hidden' as const, titleBarOverlay: titleBarColors(), autoHideMenuBar: true } : {}),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
   })
@@ -43,7 +43,7 @@ function showApprovalWindow() {
   if (!approvalWindow) {
     approvalWindow = new BrowserWindow({
       width: 430, height: 390, minWidth: 380, minHeight: 330,
-      title: 'Polaris Agent · 操作确认', alwaysOnTop: true, resizable: true,
+      title: 'Polaris-Agent · 操作确认', alwaysOnTop: true, resizable: true,
       backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b2029' : '#ffffff', icon: windowIcon, show: false,
       webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
     })
@@ -62,6 +62,9 @@ app.whenReady().then(() => {
   ipcMain.handle('notify', (_e, title: string, body: string) => new Notification({ title, body }).show())
   ipcMain.handle('show-approval', () => showApprovalWindow())
   ipcMain.handle('hide-approval', () => approvalWindow?.hide())
+  ipcMain.handle('set-theme', (_event, theme: string) => {
+    if (theme === 'system' || theme === 'light' || theme === 'dark') nativeTheme.themeSource = theme
+  })
   createWindow(); app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow() })
 })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })

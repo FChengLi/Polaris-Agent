@@ -1,12 +1,12 @@
 // 与 Host 的 JSON-RPC 返回值对应；字段名保持后端的 snake_case 格式。
 export interface Conversation { id: string; title: string; created_at: string; updated_at: string; message_count: number }
 export interface Message { role: 'system'|'user'|'assistant'|'tool'; content: string|null; name?: string|null; reasoning?: string|null; tool_call_id?:string|null; tool_calls?:Array<{id:string;name:string;arguments:Record<string,unknown>}> }
-export interface Run { id:string; conversation_id:string|null; status:string; user_message:string; created_at:string; updated_at:string; error:string|null; stop_reason?:string|null; mode:'normal'|'plan'; source?:string|null; recovered_from_run_id?:string|null }
+export interface Run { id:string; conversation_id:string|null; status:string; is_active?:boolean; user_message:string; created_at:string; updated_at:string; error:string|null; stop_reason?:string|null; mode:'normal'|'plan'; source?:string|null; recovered_from_run_id?:string|null }
 export interface Approval { id:string; run_id:string|null; conversation_id?:string|null; tool_name:string; arguments:Record<string,unknown>; reason:string; status:string; created_at:string; resolved_at?:string|null; resolution_scope?:PermissionScope; ui_scope?:string; available_scopes?:PermissionScope[] }
 export type PermissionScope='once'|'run'|'conversation'|'global'
 export interface Automation { id:string; title:string; prompt:string; status:string; schedule:{kind:string;run_at:string|null;interval_seconds:number|null;cron_expr:string|null;timezone:string}; next_run_at:string|null; last_run_at:string|null; last_run_id?:string|null }
 export interface Artifact { id:string;kind:'file'|'url';title:string;description:string|null;filename:string|null;mime_type:string|null;size_bytes:number;created_at:string;source_url?:string|null;run_id?:string|null;conversation_id?:string|null }
-export interface Task { id:string;title:string;description:string|null;goal?:string|null;status:string;steps:Array<{id:string;title:string;description?:string;status:string}>;updated_at:string }
+export interface Task { id:string;title:string;description:string|null;goal?:string|null;status:string;steps:Array<{id:string;title:string;description?:string;status:string}>;updated_at:string;owner_conversation_id?:string|null;run_ids?:string[] }
 export interface ModelUsage {
   input_tokens:number; output_tokens:number; total_tokens:number; model_calls:number;
   cached_input_tokens:number|null; uncached_input_tokens:number|null;

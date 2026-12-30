@@ -1,25 +1,28 @@
 <div align="center">
-  <img src="desktop/public/brand/polaris-north-star.png" width="88" alt="Polaris Agent 北极星图标" />
-  <h1>Polaris Agent · 北极星</h1>
+  <img src="desktop/public/brand/polaris-north-star.png" width="88" alt="Polaris-Agent 北极星图标" />
+  <h1>Polaris-Agent</h1>
   <p>一个在学习 Agent 的过程中，自己尝试搭建的本地智能体项目。</p>
   <p>简体中文 · <a href="README.en.md">English</a></p>
 </div>
 
 ## 关于这个项目
 
-我在学习 Agent 之余，想自己动手把对话、工具调用、任务执行和桌面界面串起来，于是有了 Polaris Agent。
+我在学习 Agent 之余，想自己动手把对话、工具调用、任务执行和桌面界面串起来，于是有了 Polaris-Agent。
 
 这个仓库主要用来记录我的学习与实践。我会随着学习进度不定期更新，尝试新的能力，也会继续改进已有实现。目前仍是个人实验项目，功能和接口可能变化，欢迎交流、提 Issue 或分享建议。
 
 ## 界面预览
 
-![Polaris Agent 深色工作区](docs/images/workspace-dark.png)
+![Polaris-Agent 深色欢迎页](docs/images/workspace-dark.png)
 
-*预览使用演示对话内容。应用支持跟随系统切换浅色与深色外观，界面目前以中文为主。*
+*截图使用演示会话。默认显示深色欢迎页，也可以在右上角选择浅色或跟随系统。*
+
+[查看聊天界面](docs/images/chat-dark.png) · [查看浅色欢迎页](docs/images/workspace-light.png)
 
 ## 目前实现了什么
 
-- **对话与工具执行**：流式回答、推理片段、工具进度，支持普通模式与计划模式。
+- 支持按标题和聊天内容搜索会话。切换会话时，当前窗口会保留各自的草稿和运行模式。
+- 执行模式支持流式回答、工具进度和操作审批。计划模式先生成步骤，确认后可以继续执行。
 - **运行记录**：查看执行步骤、检查点、用量和 Trace，支持中断与恢复。
 - **审批**：敏感操作确认，电脑操作可通过独立置顶窗口审批。
 - **自动化**：一次性、间隔和 Cron 任务。
@@ -77,7 +80,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\scripts\create-desktop-shortcut.ps1
 ```
 
-之后可以双击桌面的 **Polaris Agent** 图标。生成的 `Polaris Agent.exe` 是本地源码项目的启动器，需要保留项目目录及运行环境；它不是独立安装包，仓库不提交生成的可执行文件。
+之后可以双击桌面快捷方式打开 Polaris-Agent。启动器依赖本地项目目录和运行环境，生成的可执行文件不提交到仓库。
 
 ### 手动开发启动
 
@@ -164,4 +167,4 @@ GitHub Actions 配置包含后端测试与静态检查、桌面端测试与构�
 
 欢迎通过 Issue 反馈问题。描述复现步骤和系统环境即可，请不要附上密钥或私人对话。
 
-目前尚未为项目代码选择开源许可证，公开仓库不等于授予代码再分发或商用许可。第三方依赖与字体遵循各自许可证；字体授权文件随资源保留在 [`desktop/public/fonts/`](desktop/public/fonts/)。界面图标使用 Lucide，北极星标识使用图像生成工具制作，提示词记录在品牌资源目录中。
+目前尚未为项目代码选择开源许可证，公开仓库不等于授予代码再分发或商用许可。第三方依赖与字体遵循各自许可证；字体授权文件随资源保留在 [`desktop/public/fonts/`](desktop/public/fonts/)。界面图标使用 Lucide，北极星标识、蓝帽机器人吉祥物和雪人插画使用图像生成工具制作。

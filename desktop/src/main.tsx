@@ -5,6 +5,7 @@ import App from './App'
 import ApprovalWindow from './ApprovalWindow'
 import './styles.css'
 import './workspace.css'
+import './chat.css'
 
 const client = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 1500 } } })
 const Surface=window.location.hash==='#approval'?ApprovalWindow:App

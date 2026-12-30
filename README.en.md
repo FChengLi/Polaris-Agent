@@ -1,25 +1,28 @@
 <div align="center">
-  <img src="desktop/public/brand/polaris-north-star.png" width="88" alt="Polaris Agent North Star logo" />
-  <h1>Polaris Agent</h1>
+  <img src="desktop/public/brand/polaris-north-star.png" width="88" alt="Polaris-Agent North Star logo" />
+  <h1>Polaris-Agent</h1>
   <p>A local agent project I am building while learning how agents work.</p>
   <p><a href="README.md">简体中文</a> · English</p>
 </div>
 
 ## About this project
 
-While learning about agents, I wanted to connect conversations, tool calls, task execution, and a desktop interface myself. That became Polaris Agent.
+While learning about agents, I wanted to connect conversations, tool calls, task execution, and a desktop interface myself. That became Polaris-Agent.
 
 This repository is a record of my learning and experiments. I will update it from time to time as I learn, try new capabilities, and improve the implementation. It is a personal experimental project; features and interfaces may change. Questions, issues, and suggestions are welcome.
 
 ## Preview
 
-![Polaris Agent dark workspace](docs/images/workspace-dark.png)
+![Polaris-Agent dark welcome screen](docs/images/workspace-dark.png)
 
-*The preview contains demonstration conversation content. The app follows the system light or dark appearance. The interface is currently primarily in Chinese.*
+*The screenshots use demo conversations. The interface is primarily in Chinese. It opens in dark mode and also supports light mode and the system theme.*
+
+[View a conversation](docs/images/chat-dark.png) · [View the light welcome screen](docs/images/workspace-light.png)
 
 ## What is implemented
 
-- **Conversations and tools**: streaming responses, reasoning fragments, tool progress, normal and plan modes.
+- Search conversation titles and messages. The current window keeps separate drafts and modes for each conversation.
+- Execution mode streams replies and shows tool activity and approval requests. Plan mode lets you review steps before continuing.
 - **Run history**: execution steps, checkpoints, usage and traces, with interruption and recovery.
 - **Approvals**: confirmation for sensitive actions, plus an independent always-on-top window for computer operations.
 - **Automations**: one-time, interval, and Cron tasks.
@@ -77,7 +80,7 @@ Open Settings in the app to configure your model, endpoint, and API key. Alterna
 .\scripts\create-desktop-shortcut.ps1
 ```
 
-You can then open **Polaris Agent** from your desktop. The generated `Polaris Agent.exe` launches the local source project and requires its directory and runtime dependencies. It is not a standalone installer, and generated executables are not committed.
+Use the desktop shortcut to open Polaris-Agent. The launcher requires the local project directory and runtime dependencies. Generated executables stay out of the repository.
 
 ### Manual development setup
 
@@ -164,4 +167,4 @@ GitHub Actions is configured for backend tests and static checks, desktop tests 
 
 Issues are welcome. Include reproduction steps and your system environment, and leave out credentials and private conversations.
 
-No open-source license has been selected for the project code yet. A public repository does not itself grant redistribution or commercial-use rights. Third-party dependencies and fonts retain their own licenses; bundled font licenses are in [`desktop/public/fonts/`](desktop/public/fonts/). Interface icons use Lucide. The North Star logo was created with an image-generation tool; its prompt is recorded alongside the brand assets.
+No open-source license has been selected for the project code yet. A public repository does not itself grant redistribution or commercial-use rights. Third-party dependencies and fonts retain their own licenses; bundled font licenses are in [`desktop/public/fonts/`](desktop/public/fonts/). Interface icons use Lucide. I used image generation for the North Star emblem, the robot mascot in the blue hat, and the winter illustration.

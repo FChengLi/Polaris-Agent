@@ -25,6 +25,9 @@ function PreferencesView() {
   const current = useMemo(() => settings.data?.providers?.find((p: any) => p.provider === provider), [settings.data, provider])
   const [draft, setDraft] = useState<any>({})
   const [roles, setRoles] = useState<any>({})
+  useEffect(() => {
+    if (settings.data?.default_provider) setProvider(settings.data.default_provider)
+  }, [settings.data?.default_provider])
   useEffect(() => { if (current) setDraft({ ...current, api_key: '' }) }, [current])
   useEffect(() => { if (settings.data) setRoles({ reflection: settings.data.reflection, maintenance: settings.data.maintenance, summary: settings.data.summary, skill_learning: settings.data.skill_learning }) }, [settings.data])
 

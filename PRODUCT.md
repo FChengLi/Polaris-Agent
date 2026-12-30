@@ -1,8 +1,8 @@
-# Polaris Agent
+# Polaris-Agent
 
 ## Product
 
-Polaris Agent is a local AI Agent Harness with an Electron desktop workspace, a React frontend, and a Python Host connected over JSON-RPC. Product facts are grounded in README.md and the existing application.
+Polaris-Agent is a local AI Agent Harness with an Electron desktop workspace, a React frontend, and a Python Host connected over JSON-RPC. Product facts are grounded in README.md and the existing application.
 
 ## Users and work
 
@@ -17,9 +17,9 @@ The workspace supports sustained conversation, planning, tool execution, and ins
 
 ## Confirmed redesign constraints
 
-- Preserve existing functionality and business behavior. The requested change is visual.
+- Preserve existing functionality and business behavior. Keep drafts, tool activity, plans and approvals scoped to their conversation.
 - Prioritize icon consistency, sidebar, conversation area, typography and spacing.
-- The user selected cool white surfaces, graphite text and star blue accents.
+- Use a deep navy welcome screen with a winter illustration. Keep the reading surface free of scenery. Offer cool white and system themes.
 - Use Impeccable and Taste Skill to avoid generic AI interface styling and establish a coherent visual system.
 
 ## Platform constraints
@@ -28,6 +28,4 @@ The desktop frontend must continue to load bundled assets in Electron. Fonts are
 
 ## Product name
 
-The user confirmed Polaris Agent (北极星智能体). The interface uses the new name and a subdued blue-and-white North Star emblem generated with image_gen and explicitly selected by the user. Existing internal identifiers, RPC protocols and data/profile locations remain compatible. The user also requested Apple-like interface typography; use native Apple system faces on macOS and bundled Inter/Noto Sans SC elsewhere.
-
-Latest visual confirmation: use the user-selected blue circular North Star badge, with no letter P. Match application accents to the logo and use neutral graphite/slate in dark appearance. This supersedes the initial green palette. The later glowing logo variant was not selected.
+Polaris-Agent uses the blue-and-white North Star for the application and the blue-hatted robot for assistant messages. The winter welcome illustration places the robot next to snowmen. Preserve the existing data locations and internal identifiers. Use native Apple system fonts on macOS and bundled Inter and Noto Sans SC elsewhere.
